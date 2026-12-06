@@ -805,10 +805,12 @@ const emailService = {
 	},
 
 	async sendByResend(resendToken, params) {
+		const [fromLocal, fromDomain] = params.accountEmail.split('@');
+		const asciiFrom = `${fromLocal}@${new URL('http://' + fromDomain).hostname}`;
 		const resend = new Resend(resendToken);
 
 		const sendForm = {
-			from: `${params.name} <${params.accountEmail}>`,
+			from: `${params.name} <${asciiFrom}>`,
 			to: [...params.receiveEmail],
 			subject: params.subject,
 			text: params.text,
