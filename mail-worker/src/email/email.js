@@ -15,7 +15,9 @@ import webhookService from '../service/webhook-service';
 import { notifyMailWs } from '../websocket/notify';
 
 export async function email(message, env, ctx) {
+
 	try {
+
 		const {
 			receive,
 			tgChatId,
@@ -37,6 +39,7 @@ export async function email(message, env, ctx) {
 			aiCodeFilter,
 			domainList
 		} = await settingService.query({ env });
+
 		// 入站收件人可能是 punycode 形式（如 admin@jiezhistudio.xn--fiqs8s），
 		// 而账号是 Unicode 形式（如 admin@jiezhistudio.中国），先归一化为 Unicode 再匹配账号。
 		let toEmail = message.to;
@@ -50,176 +53,198 @@ export async function email(message, env, ctx) {
 				}
 			}
 		}
+
 		if (receive === settingConst.receive.CLOSE) {
 			message.setReject('Service suspended');
 			return;
 		}
+
 		const reader = message.raw.getReader();
 		let content = '';
+
 		while (true) {
 			const { done, value } = await reader.read();
 			if (done) break;
 			content += new TextDecoder().decode(value);
 		}
+
 		const email = await PostalMime.parse(content);
 
 
 		const blockFlag = checkBlock(blackSubject, blackContent, blackFrom, email);
+
 		if (blockFlag) {
 			message.setReject('Message rejected');
 			return;
 		}
+
 		let account = await accountService.selectByEmailIncludeDel({ env: env }, toEmail);
+
 		if (!account) {
 			const baseEmail = emailUtils.getBaseEmail(toEmail);
 			if (baseEmail && baseEmail !== toEmail) {
 				account = await accountService.selectByEmailIncludeDel({ env: env }, baseEmail);
 			}
 		}
-		let availDomain = [];
-		if (account && account.roleId) {
-			const roleRow = await roleService.selectById({ env }, account.roleId);
-			if (roleRow && roleRow.availDomain) {
-				availDomain = roleRow.availDomain.split(',');
-			}
-		}
-		if (!roleService.hasAvailDomainPerm(availDomain, toEmail)) {
-			message.setReject('This email address is not allowed');
+
+		if (!account && noRecipient === settingConst.noRecipient.CLOSE) {
+			message.setReject('Recipient not found');
 			return;
 		}
+
+		let userRow = {}
+
+		if (account) {
+			 userRow = await userService.selectByIdIncludeDel({ env: env }, account.userId);
+		}
+
+		if (account && userRow.email !== env.admin) {
+
+			let { banEmail, availDomain } = await roleService.selectByUserId({ env: env }, account.userId);
+
+			if (!roleService.hasAvailDomainPerm(availDomain, toEmail)) {
+				message.setReject('The recipient is not authorized to use this domain.');
+				return;
+			}
+
+			if(roleService.isBanEmail(banEmail, email.from.address)) {
+				message.setReject('The recipient is disabled from receiving emails.');
+				return;
+			}
+
+		}
+
+
 		if (!email.to) {
 			email.to = [{ address: toEmail, name: emailUtils.getName(toEmail)}]
 		}
+
 		const toName = email.to.find(item => item.address === toEmail)?.name || '';
-		const subject = email.subject || '';
-		const senderName = email.from?.name || '';
-		const senderEmail = message.from;
-		const replyToEmail = email.replyTo?.length ? email.replyTo[0].address : null;
-		const rawHtml = email.html || '';
-		const rawText = email.text || '';
-		const createDate = new Date().toISOString();
-		let userRow = null;
-		if (account) {
-			 userRow = await userService.selectById({ env }, account.userId);
-		}
-		let params = {
-			userId: userRow?.id || 0,
+		const code = await aiService.extractCode({ env }, email, { aiCode, aiCodeFilter });
+		const fromAddress = email.from?.address || '';
+
+		const params = {
 			toEmail: toEmail,
-			toName,
-			fromName: senderName,
-			fromEmail: senderEmail,
-			replyToEmail,
-			subject,
-			rawHtml,
-			rawText,
-			isRead: isDel.NO,
-			isStar: isDel.NO,
-			createDate,
-			attachments: []
+			toName: toName,
+			sendEmail: fromAddress,
+			name: email.from?.name || emailUtils.getName(fromAddress),
+			senderEmail: message.from || '',
+			subject: email.subject,
+			code,
+			content: email.html,
+			text: email.text,
+			cc: email.cc ? JSON.stringify(email.cc) : '[]',
+			bcc: email.bcc ? JSON.stringify(email.bcc) : '[]',
+			recipient: JSON.stringify(email.to),
+			inReplyTo: email.inReplyTo,
+			relation: email.references,
+			messageId: email.messageId,
+			userId: account ? account.userId : 0,
+			accountId: account ? account.accountId : 0,
+			isDel: isDel.DELETE,
+			status: emailConst.status.SAVING
 		};
-		// 附件需要先解析，入库前处理好附件信息
-		for (const attachment of email.attachments || []) {
-			attachment.key = constant.ATTACHMENT_PREFIX + await fileUtils.getBuffHash(attachment.content) + fileUtils.getFileExt(attachment.filename);
-			attachment.size = attachment.content.byteLength;
-			const result = await attService.saveAttachment({ env }, attachment, r2Domain);
-			if (!result) {
-				message.setReject('Failed to save attachment');
-				return;
-			}
-			params.attachments.push(result);
-		}
-		// ai 识别
-		if (aiCode === settingConst.aiCode.OPEN) {
-			const aiFlag = await aiService.handleReceiveEmail({ env }, { email, aiCodeFilter });
-			if (aiFlag) {
-				message.setReject('Message rejected');
-				return;
+
+		const attachments = [];
+		const cidAttachments = [];
+
+		for (let item of email.attachments) {
+			let attachment = { ...item };
+			attachment.key = constant.ATTACHMENT_PREFIX + await fileUtils.getBuffHash(attachment.content) + fileUtils.getExtFileName(item.filename);
+			attachment.size = item.content.length ?? item.content.byteLength;
+			attachments.push(attachment);
+			if (attachment.contentId) {
+				cidAttachments.push(attachment);
 			}
 		}
-		const emailRow = await emailService.insert({ env }, params);
-		if (emailRow.code === 0) {
-			message.setReject('Failed to receive email');
-			return;
+
+		let emailRow = await emailService.receive({ env }, params, cidAttachments, r2Domain);
+
+		attachments.forEach(attachment => {
+			attachment.emailId = emailRow.emailId;
+			attachment.userId = emailRow.userId;
+			attachment.accountId = emailRow.accountId;
+		});
+
+		try {
+			if (attachments.length > 0) {
+				await attService.addAtt({ env }, attachments);
+			}
+		} catch (e) {
+			console.error(e);
 		}
+
 		emailRow = await emailService.completeReceive({ env }, account ? emailConst.status.RECEIVE : emailConst.status.NOONE, emailRow.emailId);
-		// 收信成功后推送
-		if (account) {
-			 const emailInfo = await emailService.selectById({ env }, emailRow.emailId);
-			 ctx.waitUntil(notifyMailWs({ env }, account.userId, emailInfo));
-			if (tgBotStatus === settingConst.tgBotStatus.OPEN && tgChatId) {
-				 ctx.waitUntil(telegramService.sendMailNotify({ env }, tgChatId, emailInfo));
+
+		// 有账号才推个人收件箱；无人收件（无 account / userId=0）只推全部邮件。
+		notifyMailWs(env, ctx, emailRow);
+
+		if (ruleType === settingConst.ruleType.RULE) {
+			if (!emailService.matchForwardRule({
+				ruleEmail,
+				userEmail: userRow?.email
+			})) {
+				return;
 			}
 		}
-		// 转发
+
+		//转发到TG
+		if (tgBotStatus === settingConst.tgBotStatus.OPEN && tgChatId) {
+			await telegramService.sendEmailToBot({ env }, emailRow)
+		}
+
+		//转发到其他邮箱
 		if (forwardStatus === settingConst.forwardStatus.OPEN && forwardEmail) {
-			let forwardRule = null;
-			if (ruleType === settingConst.ruleType.FORWARD) {
-				forwardRule = emailService.matchForwardRule({ ruleEmail, userEmail: userRow?.email })
-			}
-			if (ruleType === settingConst.ruleType.FORWARD_ALL || forwardRule) {
-				if (!noRecipient || account) {
-					try {
-						await message.forward(forwardEmail);
-					} catch (e) {
-						console.error('Forward failed', e);
-					}
+
+			const emails = forwardEmail.split(',');
+
+			await Promise.all(emails.map(async email => {
+
+				try {
+					await message.forward(email);
+				} catch (e) {
+					console.error(`转发邮箱 ${email} 失败：`, e);
 				}
-			}
+
+			}));
+
 		}
-		// webhook
+
+		//转发到 Webhook
 		if (webhookStatus === settingConst.webhookStatus.OPEN && webhookUrl) {
-			const emailInfo = await emailService.selectById({ env }, emailRow.emailId);
-			if (emailInfo) {
-				ctx.waitUntil(webhookService.handleReceiveEmail({ env }, emailInfo, webhookUrl, webhookRetry, webhookSecret));
-			}
+			await webhookService.sendEmail({ env }, emailRow, webhookUrl, webhookRetry, webhookSecret);
 		}
+
 	} catch (e) {
-		console.error('Email handler error', e);
-		message.setReject('Failed to receive email');
-		return false;
+		console.error('邮件接收异常: ', e);
+		throw e
 	}
 }
 
-function checkBlock(blackSubject, blackContent, blackFrom, email) {
-	let flag = false;
-	const subject = email.subject || '';
-	const text = email.text || '';
-	const fromEmail = email.from?.address || '';
-	if (blackSubject) {
-		for (const s of blackSubject.split(',')) {
-			if (s && subject.includes(s)) {
-				flag = true;
-				break;
-			}
-		}
-	}
-	if (!flag && blackContent) {
-		for (const s of blackContent.split(',')) {
-			if (s && text.includes(s)) {
-				flag = true;
-				break;
-			}
-		}
-	}
-	if (!flag && blackFrom) {
-		for (const s of blackFrom.split(',')) {
-			if (s && fromEmail.includes(s)) {
-				flag = true;
-				break;
-			}
-		}
-	}
-	return flag;
-}
+function checkBlock(blackSubjectStr, blackContentStr, blackFromStr, email) {
 
-function getBaseEmail(email) {
-	if (!email) return null;
-	const parts = email.split('@');
-	if (parts.length !== 2) return null;
-	const [local, domain] = parts;
-	if (!domain || !domain.includes('.')) return null;
-	const domainParts = domain.split('.');
-	if (domainParts.length < 2) return null;
-	const baseDomain = domainParts.slice(-2).join('.');
-	return `${local}@${baseDomain}`;
+	const blackFromList = blackFromStr ? blackFromStr.split(',') : []
+	const blackContentList = blackContentStr ? blackContentStr.split(',') : []
+	const blackSubjectList = blackSubjectStr ? blackSubjectStr.split(',') : []
+
+	for (const blackSubject of blackSubjectList) {
+		if (email.subject?.includes(blackSubject)) {
+			return true
+		}
+	}
+
+	for (const blackContent of blackContentList) {
+		if (email.html?.includes(blackContent) || email.text?.includes(blackContent)) {
+			return true
+		}
+	}
+
+	for (const blackFrom of blackFromList) {
+		if (email.from.address === blackFrom || emailUtils.getDomain(email.from.address) === blackFrom) {
+			return true
+		}
+	}
+
+	return false
+
 }
