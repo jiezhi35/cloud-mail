@@ -6,21 +6,21 @@ keep_vars = true
 [observability]
 enabled = true
 
-#[[d1_databases]]
-#binding = "db"			# D1 binding name; do not change
-#database_name = ""		# D1 database name
-#database_id = ""		# D1 database id
+[[d1_databases]]
+binding = "db"			# D1 binding name; do not change
+database_name = "cloud-mail"		# D1 database name
+database_id = "aed8139e-49e0-44bb-96b9-8c9313aaae00"		# D1 database id
 
-#[[kv_namespaces]]
-#binding = "kv"			# KV binding name; do not change
-#id = ""					# KV namespace id
+[[kv_namespaces]]
+binding = "kv"			# KV binding name; do not change
+id = "28c670cba6e74de2823bc9e90e70abff"					# KV namespace id
 
 #[[r2_buckets]]
 #binding = "r2"			# R2 binding name; do not change
 #bucket_name = ""		# R2 bucket name
 
-#[[send_email]]
-#name = "email"			# Cloudflare Email Sending; used first if configured
+[[send_email]]
+name = "email"			# Cloudflare Email Sending; used first if configured
 
 [[send_email]]
 name = "forward"		# Forward in-app mail to other verified addresses; not limited to one address
